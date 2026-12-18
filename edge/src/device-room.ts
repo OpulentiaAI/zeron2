@@ -20,6 +20,7 @@
 import { ensureNudges, enqueueNudge, pendingNudges, acknowledgeNudge, NUDGE_PAGE } from "./device-nudges";
 import { BytesReader, BytesWriter } from "loro-protocol";
 import { createBlobStore, getJsonBlob, putJsonBlob, type BlobStore } from "./blobs";
+import { readJsonCapped } from "./read-capped";
 import { AUTH_USER_HEADER, CALLER_DEVICE_HEADER, type Env } from "./env";
 
 export interface DeviceFrameHeader {
@@ -97,6 +98,13 @@ const RELAY_KIND = " relay";
 export const NUDGE_KIND = "nudge";
 const NUDGE_ACK_KIND = "nudgeAck";
 const CHAT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+/** A sidecar slot holds a host-published JSON snapshot (a repos list is the
+ * big one) — generous, but a bound. Capped by the bytes that arrive: the
+ * slot lands in this room's storage, so an uncapped one is storage a caller
+ * the room trusts can spend without limit. */
+const MAX_SIDECAR_BYTES = 4 * 1024 * 1024;
+/** A nudge carries one chat id and nothing else. */
+const MAX_NUDGE_BYTES = 1024;
 
 export class DeviceRoom implements DurableObject {
   private readonly ctx: DurableObjectState;
@@ -209,7 +217,13 @@ export class DeviceRoom implements DurableObject {
         return value === undefined ? json({ error: "not_found" }, 404) : json(value);
       }
       if (request.method === "POST") {
-        putJsonBlob(this.blobs, `sidecar:${name}`, await request.json());
+        const capped = await readJsonCapped(request, MAX_SIDECAR_BYTES);
+        if (!capped.ok) {
+          return capped.reason === "too_large"
+            ? json({ error: "too_large" }, 413)
+            : json({ error: "bad_request", message: "malformed body" }, 400);
+        }
+        putJsonBlob(this.blobs, `sidecar:${name}`, capped.value);
         return json({ ok: true });
       }
     }
@@ -240,8 +254,13 @@ export class DeviceRoom implements DurableObject {
     // own doc before executing anything.
     if (url.pathname === "/nudge" && request.method === "POST") {
       if (!owner || owner !== userId) return json({ error: "forbidden" }, owner ? 403 : 404);
-      const body = (await request.json().catch(() => null)) as { chatId?: string } | null;
-      const chatId = body?.chatId;
+      const capped = await readJsonCapped(request, MAX_NUDGE_BYTES);
+      if (!capped.ok) {
+        return capped.reason === "too_large"
+          ? json({ error: "too_large" }, 413)
+          : json({ error: "bad_chat_id" }, 400);
+      }
+      const chatId = (capped.value as { chatId?: string } | null)?.chatId;
       if (!chatId || !CHAT_ID_RE.test(chatId)) return json({ error: "bad_chat_id" }, 400);
       const queued = enqueueNudge(this.ctx.storage.sql, chatId);
       const host = this.liveHost();

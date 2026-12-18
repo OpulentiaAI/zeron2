@@ -23,6 +23,7 @@ import { bearerFromRequest, verifyToken } from "./auth";
 import { forgetCard } from "./card-cache";
 import type { Env } from "./env";
 import { cleanImage } from "./image-check";
+import { readJsonCapped } from "./read-capped";
 import { nameProblem, orgNameProblem } from "./names";
 import { MAX_LIVE_STEP_UPS, STEP_UP_TTL_MS, newStepUpToken, stepUpHash, stepUpRequired } from "./step-up";
 import { userDirectoryStub, type MemberProfile } from "./user-directory";
@@ -68,12 +69,17 @@ const orgExists = (organizationId: string | null): Response => json({ error: "or
 const authFailed = (e: unknown): Response =>
   json({ error: e instanceof WorkOsAuthFailed ? e.message : "authentication failed" }, 401);
 
-const bodyJson = async <T>(request: Request): Promise<T | undefined> => {
-  try {
-    return (await request.json()) as T;
-  } catch {
-    return undefined;
-  }
+/** Every auth body is a handful of short strings; the cap is on the bytes
+ * that arrive, not on what `content-length` claims. */
+const MAX_AUTH_BODY_BYTES = 64 * 1024;
+
+/** A request's JSON body, or a Response refusing it: `too_large` when more
+ * than `MAX_AUTH_BODY_BYTES` arrived, `undefined`-equivalent (a 400 at the
+ * call site) when it parsed to nothing usable. */
+const bodyJson = async <T>(request: Request): Promise<T | Response | undefined> => {
+  const capped = await readJsonCapped(request, MAX_AUTH_BODY_BYTES);
+  if (capped.ok) return capped.value as T;
+  return capped.reason === "too_large" ? tooLarge() : undefined;
 };
 
 /** A new step-up ticket for `userId`, or undefined when the directory can't
@@ -104,6 +110,7 @@ export const handleAuthRoute = async (
   if (parts[1] === "exchange" && parts.length === 2 && request.method === "POST") {
     if (!apiKey) return notConfigured();
     const body = await bodyJson<{ code?: string }>(request);
+    if (body instanceof Response) return body;
     if (typeof body?.code !== "string") return json({ error: "missing code" }, 400);
     let exchanged: Awaited<ReturnType<typeof exchange>>;
     try {
@@ -120,6 +127,7 @@ export const handleAuthRoute = async (
   if (parts[1] === "refresh" && parts.length === 2 && request.method === "POST") {
     if (!apiKey) return notConfigured();
     const body = await bodyJson<{ refreshToken?: string; organizationId?: string }>(request);
+    if (body instanceof Response) return body;
     if (typeof body?.refreshToken !== "string") return json({ error: "missing refreshToken" }, 400);
     if (body.organizationId !== undefined && typeof body.organizationId !== "string") {
       return json({ error: "missing refreshToken" }, 400);
@@ -158,6 +166,7 @@ export const handleAuthRoute = async (
     }
     if (request.method === "POST") {
       const body = await bodyJson<{ name?: string }>(request);
+      if (body instanceof Response) return body;
       if (typeof body?.name !== "string") return json({ error: "missing name" }, 400);
       const trimmed = body.name.trim();
       if (trimmed.length === 0 || trimmed.length > 80) {
@@ -314,6 +323,8 @@ const upstream = (e: unknown, route: string): Response => {
 const forbidden = (): Response => json({ error: "forbidden" }, 403);
 const notFound = (): Response => json({ error: "not_found" }, 404);
 const invalid = (): Response => json({ error: "invalid" }, 400);
+/** A body past the route's cap (read-capped.ts). */
+const tooLarge = (): Response => json({ error: "too_large" }, 413);
 /** A name names.ts refuses: it would go out in WorkOS's emails. */
 const invalidName = (reason: string): Response => json({ error: "invalid_name", reason }, 400);
 /** Someone else is changing this org's roles right now: try again. */
@@ -536,6 +547,7 @@ const confirms = (confirm: string, email: string | null | undefined): boolean =>
  * finishes the edge's part. */
 const deleteMe = async (request: Request, env: Env, apiKey: string, userId: string): Promise<Response> => {
   const body = await bodyJson<{ confirm?: unknown; stepUp?: unknown }>(request);
+  if (body instanceof Response) return body;
   const confirm = body?.confirm;
   // Nothing is asked of WorkOS without the address typed.
   if (typeof confirm !== "string" || confirm.trim() === "") return invalid();
@@ -677,6 +689,7 @@ const finishDeleted = async (env: Env, userId: string, confirm: string): Promise
  * which only the directory keeps. Either, or both. */
 const patchMe = async (request: Request, env: Env, url: URL, apiKey: string, userId: string): Promise<Response> => {
   const body = await bodyJson<Record<string, unknown>>(request);
+  if (body instanceof Response) return body;
   const hasName = !!body && typeof body === "object" && "name" in body;
   const hasTitle = !!body && typeof body === "object" && "title" in body;
   if (!hasName && !hasTitle) return invalid();
@@ -761,7 +774,9 @@ const gate = async (ctx: OrgContext, admin: boolean): Promise<Response | undefin
 };
 
 const patchOrg: OrgHandler = async (ctx) => {
-  const name = nameFrom(await bodyJson<unknown>(ctx.request));
+  const body = await bodyJson<unknown>(ctx.request);
+  if (body instanceof Response) return body;
+  const name = nameFrom(body);
   if (!name) return invalid();
   const problem = orgNameProblem(name);
   if (problem) return invalidName(problem);
@@ -887,7 +902,9 @@ const removeMember: OrgHandler = (ctx) => adminChange(ctx, true, () => removeMem
 const ROLES = new Set(["admin", "member"]);
 
 const patchMember: OrgHandler = async (ctx) => {
-  const role = (await bodyJson<{ role?: unknown }>(ctx.request))?.role;
+  const body = await bodyJson<{ role?: unknown }>(ctx.request);
+  if (body instanceof Response) return body;
+  const role = body?.role;
   if (typeof role !== "string" || !ROLES.has(role)) return invalid();
   return adminChange(ctx, role !== "admin", () => setMembershipRole(ctx.apiKey, ctx.itemId!, role));
 };
@@ -1001,7 +1018,9 @@ const invite = async (
   userId: string,
   organizationId: string
 ): Promise<Response> => {
-  const emails = inviteEmails(await bodyJson<unknown>(request));
+  const body = await bodyJson<unknown>(request);
+  if (body instanceof Response) return body;
+  const emails = inviteEmails(body);
   if (!emails) return json({ error: "invalid" }, 400);
   try {
     const memberships = await listOrgs(apiKey, userId);
