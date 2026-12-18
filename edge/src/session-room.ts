@@ -49,6 +49,7 @@ import {
   materializeTail
 } from "./session-doc";
 import { createBlobStore, getJsonBlob, putJsonBlob, type BlobStore } from "./blobs";
+import { readCapped, readJsonCapped } from "./read-capped";
 import { appendUpdateRow, ensureUpdateLog, readUpdateRows } from "./update-log";
 import { AUTH_USER_HEADER, ROOM_KIND_HEADER, type Env } from "./env";
 
@@ -65,6 +66,9 @@ const FRAGMENT_BYTES = 200_000;
  * applies the same discipline inbound (crates/sync MAX_FRAGMENT_COUNT). */
 const MAX_REASSEMBLED_BYTES = 32 * 1024 * 1024;
 const MAX_FRAGMENT_COUNT = 4096;
+/** `/diff` holds a working-tree patch; the Rust publisher caps the same patch
+ * at 3 MiB (crates/engine/src/diff_sync.rs), so this is that plus room. */
+const MAX_DIFF_BYTES = 4 * 1024 * 1024;
 /** Keep a rolling ~5 weeks of daily frontier checkpoints. */
 const MAX_CHECKPOINTS = 36;
 /** Isolate-wide poisoned-wasm strike counter — MODULE state on purpose: every
@@ -322,7 +326,13 @@ export class SessionRoom implements DurableObject {
         if (!owner) this.setMeta("owner", userId);
         else if (owner !== userId) return json({ error: "forbidden" }, 403);
       }
-      putJsonBlob(this.blobs, "diff", await request.json());
+      const capped = await readJsonCapped(request, MAX_DIFF_BYTES);
+      if (!capped.ok) {
+        return capped.reason === "too_large"
+          ? json({ error: "too_large" }, 413)
+          : json({ error: "bad_request", message: "malformed body" }, 400);
+      }
+      putJsonBlob(this.blobs, "diff", capped.value);
       return json({ ok: true });
     }
     if (url.pathname === "/snapshot" && request.method === "GET") {
@@ -352,7 +362,9 @@ export class SessionRoom implements DurableObject {
         if (!owner) return json({ error: "not_found" }, 404);
         if (owner !== userId) return json({ error: "forbidden" }, 403);
       }
-      const body = new Uint8Array(await request.arrayBuffer());
+      const bytes = await readCapped(request, MAX_REASSEMBLED_BYTES);
+      if (!bytes) return json({ error: "too_large" }, 413);
+      const body = bytes;
       const doc = await this.ensureDoc();
       try {
         if (body.length > 0) doc.import(body);

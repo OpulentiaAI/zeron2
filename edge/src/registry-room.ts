@@ -26,6 +26,7 @@
  * auto-response pair; the one alarm does the bookkeeping flush and, daily,
  * tombstone GC + the R2 backup.
  */
+import { readJsonCapped } from "./read-capped";
 import { applyOp, validateOp, type Op, type Row } from "./registry-core";
 import { chatHost, parentOf, runnerCanSee, runnerOpRefusal, type RunnerScope } from "./registry-runner";
 import { AUTH_USER_HEADER, RUNNER_ACCOUNT_HEADER, RUNNER_DEVICE_HEADER, apnsConfig, type Env } from "./env";
@@ -107,6 +108,12 @@ interface PushLogEntry {
 }
 
 const TOKEN_RE = /^[0-9a-fA-F]{32,512}$/;
+/** A push target is a token, an environment and three booleans — nothing
+ * near a kilobyte. Capped by the bytes that arrive, like every other body. */
+const MAX_PUSH_TARGET_BYTES = 1024;
+/** `/push` takes one batch; the WS path bounds the same frame in
+ * MAX_FRAME_BYTES, so the HTTPS twin caps at least as tight. */
+const MAX_PUSH_BYTES = 2 * 1024 * 1024;
 const PUSH_LOG_MAX = 30;
 
 export class RegistryRoom implements DurableObject {
@@ -350,12 +357,12 @@ export class RegistryRoom implements DurableObject {
         return json({ ok: true });
       }
       if (request.method === "POST") {
-        let body: Record<string, unknown>;
-        try {
-          body = (await request.json()) as Record<string, unknown>;
-        } catch {
+        const capped = await readJsonCapped(request, MAX_PUSH_TARGET_BYTES);
+        if (!capped.ok) {
+          if (capped.reason === "too_large") return json({ error: "too_large" }, 413);
           return json({ error: "bad_request", message: "malformed body" }, 400);
         }
+        const body = (capped.value ?? {}) as Record<string, unknown>;
         const token = typeof body.token === "string" ? body.token : "";
         const environment = body.environment === "sandbox" ? "sandbox" : body.environment === "production" ? "production" : undefined;
         if (!TOKEN_RE.test(token) || environment === undefined) {
@@ -436,14 +443,12 @@ export class RegistryRoom implements DurableObject {
       // Pre-read cap (the WS path gets this for free from MAX_FRAME_BYTES):
       // a legitimate batch is bounded well under this by MAX_BATCH_OPS ×
       // MAX_OP_BYTES; anything larger only burns this room's own CPU.
-      const declared = Number(request.headers.get("content-length") ?? "0");
-      if (declared > 2 * 1024 * 1024) return json({ error: "too_large" }, 413);
-      let frame: Record<string, unknown>;
-      try {
-        frame = (await request.json()) as Record<string, unknown>;
-      } catch {
+      const capped = await readJsonCapped(request, MAX_PUSH_BYTES);
+      if (!capped.ok) {
+        if (capped.reason === "too_large") return json({ error: "too_large" }, 413);
         return json({ error: "bad_push", message: "malformed body" }, 400);
       }
+      const frame = (capped.value ?? {}) as Record<string, unknown>;
       const outcome = this.applyPushBatch(device, frame, runner);
       if (!outcome.ok) return json({ error: outcome.code, message: outcome.message }, 400);
       return json({
