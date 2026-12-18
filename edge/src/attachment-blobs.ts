@@ -25,6 +25,7 @@
 import type { Verified } from "./auth";
 import type { Env } from "./env";
 import { json } from "./http";
+import { readCapped } from "./read-capped";
 import { runnerChatGate } from "./runner-access";
 
 /** The engine's own cap on an assembled upload (uploads.rs `MAX_BYTES`). */
@@ -91,8 +92,10 @@ export const handleAttachmentBlob = async (
 
   switch (request.method) {
     case "PUT": {
-      // R2 needs the length up front to take a stream, and the header is the
-      // only way to refuse an oversized file before storing any of it.
+      // The declared length is only a cheap early refusal: a sender may claim
+      // 0 and send 200 MB, or claim 5 and send 32, so the body is read under
+      // the cap and the bytes that arrived are what gets measured, stored and
+      // counted against the quota.
       const declared = request.headers.get("content-length");
       if (declared === null) return json({ error: "length_required" }, 411);
       const length = Number(declared);
@@ -100,9 +103,11 @@ export const handleAttachmentBlob = async (
       if (length > MAX_ATTACHMENT_BYTES) return json({ error: "too_large" }, 413);
       const sha256 = request.headers.get(SHA256_HEADER)?.toLowerCase();
       if (sha256 !== undefined && !SHA256_RE.test(sha256)) return json({ error: "bad_checksum" }, 400);
+      const body = await readCapped(request, MAX_ATTACHMENT_BYTES);
+      if (!body) return json({ error: "too_large" }, 413);
       const quota = quotaOf(env);
       const used = await usageOf(env.BLOBS, auth.userId, key, quota.objects);
-      if (used.objects + 1 > quota.objects || used.bytes + length > quota.bytes) {
+      if (used.objects + 1 > quota.objects || used.bytes + body.byteLength > quota.bytes) {
         return json(
           {
             error: "quota_exceeded",
@@ -116,7 +121,7 @@ export const handleAttachmentBlob = async (
         );
       }
       try {
-        await env.BLOBS.put(key, request.body ?? new Uint8Array(), {
+        await env.BLOBS.put(key, body, {
           ...(sha256 ? { sha256 } : {}),
           httpMetadata: { contentType: "application/octet-stream" }
         });
@@ -126,7 +131,7 @@ export const handleAttachmentBlob = async (
         console.warn("attachment store failed", String(e));
         return json({ error: "store_failed" }, 503);
       }
-      return json({ ok: true, bytes: length });
+      return json({ ok: true, bytes: body.byteLength });
     }
     case "GET":
     case "HEAD": {
