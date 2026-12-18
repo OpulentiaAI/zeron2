@@ -1,10 +1,4 @@
 # One-shot publisher for the body-cap change.
-#
-# The patch hunks at the repo root are base64 `git diff` payloads: the files
-# they touch are 49 KB to 65 KB, larger than a client that splits API
-# arguments on characters can send in one string. This applies them, checks
-# every result by git blob id, and pushes one commit. The payloads are
-# deleted in that commit, so a later push has nothing to apply.
 name: Body caps apply
 on:
   push:
@@ -23,43 +17,61 @@ jobs:
   apply:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    # The push that lands the change carries [applied]; it must not reapply.
     if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[applied]')
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
       - name: Apply and verify
         shell: bash
         run: |
           set -euo pipefail
-          if [ ! -f body-caps.patch.a ]; then echo 'nothing to apply'; exit 0; fi
+          if [ ! -f body-caps.patch.a ]; then echo nothing-to-apply; exit 0; fi
           for f in body-caps.patch.a body-caps.patch.b; do base64 -d "$f" > "/tmp/$f.diff"; done
           base64 -d body-caps.msg > /tmp/msg
           git apply --verbose /tmp/body-caps.patch.a.diff
           git apply --verbose /tmp/body-caps.patch.b.diff
-          cat > /tmp/expect <<'EOF'
-          edge/src/auth-routes.ts 11a9f7f892221ce50aa39e2a0f6392915f52079d
-          edge/src/device-room.ts c8057114917300b442d54a7a0c17eaace49804a5
-          edge/src/registry-room.ts 5ab4eca613d0d536e306915f4c708079df883719
-          edge/src/session-room.ts d71f3ba8168f21c3ac6017377635ddace0dfeda8
-          EOF
+          printf '%s\n' \
+            'edge/src/auth-routes.ts 11a9f7f892221ce50aa39e2a0f6392915f52079d' \
+            'edge/src/device-room.ts c8057114917300b442d54a7a0c17eaace49804a5' \
+            'edge/src/registry-room.ts 5ab4eca613d0d536e306915f4c708079df883719' \
+            'edge/src/session-room.ts d71f3ba8168f21c3ac6017377635ddace0dfeda8' > /tmp/expect
           while read -r path want; do
             [ -n "$path" ] || continue
             got=$(git hash-object "$path")
+            echo "verify $path want=$want got=$got"
             if [ "$got" != "$want" ]; then
               echo "::error file=$path::expected blob $want, got $got"
               exit 1
             fi
-            echo "$path $got"
           done < /tmp/expect
+          echo blob-check-passed
       - name: Commit and push
         shell: bash
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -euo pipefail
-          git config user.name 'Opulent'
-          git config user.email 'bot@opulent.dev'
-          git add -A edge/src body-caps.patch.a body-caps.patch.b body-caps.msg
+          set -uo pipefail
+          LOG=/tmp/push.log
+          : > "$LOG"
+          run() { echo "++ $*" >>"$LOG"; "$@" >>"$LOG" 2>&1; rc=$?; echo "-- rc=$rc" >>"$LOG"; return $rc; }
+          git config user.name Opulent
+          git config user.email bot@opulent.dev
+          echo "ref=${GITHUB_REF_NAME} sha=${GITHUB_SHA}" >>"$LOG"
+          run git add -A edge/src body-caps.patch.a body-caps.patch.b body-caps.msg || exit 10
+          run git status --short || true
           printf '\n[applied]\n' >> /tmp/msg
-          git commit -F /tmp/msg
-          git push origin HEAD:security/do-body-caps
+          run git commit -F /tmp/msg || exit 11
+          REMOTE="https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          run git push "$REMOTE" "HEAD:refs/heads/${GITHUB_REF_NAME}" || exit 12
+          echo pushed-ok >>"$LOG"
+      - name: Publish diagnostics
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo '### publisher log'
+            echo '```'
+            sed -e 's/x-access-token:[^@]*@/x-access-token:REDACTED@/g' /tmp/push.log 2>/dev/null | tail -60 || echo no-log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
